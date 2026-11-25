@@ -11,13 +11,18 @@
  * reg_no via linkAmazeSub.
  */
 import { Hono } from "hono";
-import * as cheerio from "cheerio";
 import {
   vtopPostForm,
   readText,
   cookieHeader,
   formParams,
 } from "../../lib/vtop";
+import {
+  parseAttendanceHtml,
+  parseAttendanceDetailHtml,
+  extractDetailKey,
+  extractLegacyDetailKey,
+} from "../../lib/parseAttendance";
 import fetchTimetable from "../../lib/fetchTimeTable";
 import { attendanceItem, courseItem } from "../../types/data/attendance";
 import { getMarks } from "../../lib/marks.htmlparser2";
@@ -345,43 +350,16 @@ attendanceRoute.post("/attendance", async (c) => {
       // Keep the attendance response available if the optional enrollment write fails.
     }
 
-    const $$$ = cheerio.load(ttHtml);
-    const attendance: attendanceItem[] = [];
-
-    $$$("#getStudentDetails table tbody tr").each((_, row) => {
-      const cols = $$$(row).find("td");
-
-      if (cols.length < 10) return;
-
-      attendance.push({
-        slNo: cols.eq(0).text().trim(),
-        courseCode: cols.eq(4).text().trim().startsWith("L")
-          ? cols.eq(1).text().trim() + "(L)"
-          : cols.eq(1).text().trim() + "(T)",
-        courseTitle: cols.eq(2).text().trim(),
-        courseType: cols.eq(3).text().trim(),
-        slotName: cols.eq(4).text().trim(),
-        faculty: cols.eq(5).text().replace(/\s+/g, " ").trim(),
-        registrationDate: cols.eq(7).text().trim(),
-        attendanceDate: cols.eq(8).text().trim(),
-        attendedClasses: parseInt(cols.eq(9).text().trim()),
-        totalClasses: parseInt(cols.eq(10).text().trim()),
-        attendancePercentage: cols.eq(11).text().trim(),
-        viewLink: cols.eq(13).find("a").attr("onclick") || null,
-      });
-    });
+    const attendance: attendanceItem[] = parseAttendanceHtml(ttHtml);
 
     const mergedAttendance: attendanceItem[] = mergeAttendanceWithTimetable(attendance, courseInfo);
 
     async function fetchDetail(course: attendanceItem): Promise<attendanceItem> {
       if (!course.viewLink || typeof course.viewLink !== "string") return course;
 
-      const match = course.viewLink.match(
-        /processViewAttendanceDetail\('([^']+)','([^']+)'\)/
-      );
-      if (!match) return course;
-
-      const [, classId, slotName] = match;
+      const key = extractDetailKey(course.viewLink);
+      const legacyKey = key ? null : extractLegacyDetailKey(course.viewLink);
+      if (!key && !legacyKey) return course;
 
       try {
         const attendanceRes = await vtopPostForm(
@@ -390,29 +368,22 @@ attendanceRoute.post("/attendance", async (c) => {
             _csrf: String(csrf),
             authorizedID: String(authorizedID),
             x: Date.now().toString(),
-            classId: String(classId),
-            slotName: String(slotName),
+            ...(key
+              ? {
+                  semesterSubId: key.semesterSubId,
+                  registerNumber: key.registerNumber || String(authorizedID),
+                  courseId: key.courseId,
+                  courseType: key.courseType,
+                }
+              : { classId: legacyKey!.classId, slotName: legacyKey!.slotName }),
           }),
           { cookies: cookieHeaderValue, timeoutMs: 20_000 }
         );
 
-        const detailHtml = await readText(attendanceRes);
-        const $$ = cheerio.load(detailHtml);
-        const detailed: Array<{ date: string; status: string }> = [];
-
-        $$("table.table tr").each((i, row) => {
-          if (i === 0) return;
-
-          const cols = $$(row).find("td");
-          if (cols.length < 5) return;
-
-          detailed.push({
-            date: cols.eq(1).text().trim(),
-            status: cols.eq(4).text().trim(),
-          });
-        });
-
-        course.viewLink = detailed as unknown as typeof course.viewLink;
+        const detail = parseAttendanceDetailHtml(await readText(attendanceRes));
+        course.viewLink = detail.entries as unknown as typeof course.viewLink;
+        if (detail.registrationDate) course.registrationDate = detail.registrationDate;
+        if (detail.attendanceDate) course.attendanceDate = detail.attendanceDate;
       } catch (err: unknown) {
         console.error(
           `Failed fetching detail for ${course.courseCode}`,
