@@ -3,15 +3,20 @@ import { selectAll } from "css-select";
 import { textContent } from "domutils";
 import type { AnyNode, Element } from "domhandler";
 import { vtopPostForm, readText, cookieHeader, formParams } from "./vtop";
-
 import { courseItem } from "../types/data/attendance";
 
 function textOf(node: AnyNode | undefined | null): string {
-    return node ? textContent(node).replace(/\r\n/g, "\n").trim() : "";
+    return node ? textContent(node).replace(/\s+/g, " ").trim() : "";
 }
 
 function getCells(row: AnyNode): Element[] {
     return selectAll("td", row) as Element[];
+}
+
+/** Pull the parenthesised component type, e.g. " Theory Only " from "( Theory Only )". */
+function componentType(courseCell: string): string {
+    const match = courseCell.match(/\(([^)]*)\)/);
+    return match ? match[1]!.trim() : "";
 }
 
 export function parseTimetableHtml(html: string): courseItem[] {
@@ -24,16 +29,18 @@ export function parseTimetableHtml(html: string): courseItem[] {
         for (const row of rows) {
             const cells = getCells(row);
             const courseCell = textOf(cells[2]);
+            // Data rows carry >= 9 cells; headers use <th> and summary rows (e.g.
+            // "Total Number Of Credits") collapse to a single <td>.
             if (cells.length < 9 || !courseCell) continue;
 
             const slotVenueCell = textOf(cells[7]);
-            const isLab = slotVenueCell.startsWith("L");
-            const courseCodeBase = courseCell.split(" ")[0] || "";
+            const typeLabel = componentType(courseCell);
+            const isLab = /^L/i.test(slotVenueCell) || /lab/i.test(typeLabel);
 
             courseInfo.push({
                 slNo: textOf(cells[0]),
                 course: courseCell,
-                courseCode: isLab ? courseCodeBase + "(L)" : courseCodeBase + "(T)",
+                courseCode: (courseCell.split(" ")[0] || "") + (isLab ? "(L)" : "(T)"),
                 LTPJC: textOf(cells[3]),
                 category: textOf(cells[4]),
                 classId: textOf(cells[6]),
