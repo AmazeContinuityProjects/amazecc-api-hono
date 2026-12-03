@@ -226,8 +226,9 @@ async function ingestAttendanceMarks(
     const credits = parseFloat(course.LTPJC?.split(" ")[4] || "0");
     if (!Number.isFinite(credits)) continue;
     const code = course.courseCode.trim();
-    courseCreditMap[`${code}(T)`] = credits;
-    courseCreditMap[`${code}(L)`] = credits;
+    // parseTimetableHtml already appends (T) / (L) to courseCode — do not append again,
+    // otherwise marks lookups miss and every course reports 0 credits.
+    courseCreditMap[code] = credits;
   }
 
   const marksResult = await getMarks(cookies, authorizedID, csrf, semesterId, courseCreditMap);

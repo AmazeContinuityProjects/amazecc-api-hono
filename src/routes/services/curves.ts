@@ -101,26 +101,14 @@ curvesRouter.post("/curves", async (c) => {
   const authHeader = c.req.raw.headers.get("authorization") ?? "";
   const body = (await c.req.json().catch(() => ({}))) as RequestBody;
 
-  // ── Resolve identity ──
+  // Identity is optional: aggregate cohort stats are public. A resolved reg_no
+  // is only used to exclude the caller from the classmates list when supplied.
   let regNo: string | null = null;
-
   if (authHeader.toLowerCase().startsWith("dpop ")) {
-    // AmazeID auth via DPoP
     const identity = await verifyAmazeSession(c.req.raw);
-    if (!identity) return adminUnauthorized();
-    if (identity.vtopRegNo) {
-      regNo = identity.vtopRegNo.trim().toUpperCase();
-    }
-    // If Amaze ID linked but no VTOP reg_no yet, we cannot proceed
-    if (!regNo) {
-      return fail(403, "profile_incomplete", {
-        detail: "Amaze ID is not linked to a VTOP account yet",
-      });
-    }
+    if (identity?.vtopRegNo) regNo = identity.vtopRegNo.trim().toUpperCase();
   } else {
-    // VTOP Auth via body credentials
     regNo = await resolveRegNo(authHeader, body);
-    if (!regNo) return adminUnauthorized();
   }
 
   try {
@@ -144,20 +132,8 @@ curvesRouter.post("/curves", async (c) => {
         return fail(400, "no_valid_classIds", { detail: "No usable class ids were provided" });
       }
 
-      const semester = body.semesterId?.trim() || null;
-      const db = getWorkerEnv().APP_DB;
-      if (!db) throw new Error("APP_DB is not configured");
-      if (semester) await ensureFfcsSemesterInD1(semester);
-
-      // Query only the requested classes for this student using indexed lookup
-      const placeholders = requested.map(() => "?").join(", ");
-      const query = semester
-        ? `SELECT class_id FROM ffcs_class_registrations WHERE semester_id = ? AND register_no = ? AND class_id IN (${placeholders})`
-        : `SELECT class_id FROM ffcs_class_registrations WHERE register_no = ? AND class_id IN (${placeholders})`;
-      const params = semester ? [semester, regNo, ...requested] : [regNo, ...requested];
-      const { results } = await db.prepare(query).bind(...params).all<{ class_id: string }>();
-      const allowed = [...new Set(results.map((row) => row.class_id))];
-      const stats = await statsForClasses(allowed);
+      // Cohort aggregates are public: any caller may read any requested class.
+      const stats = await statsForClasses(requested);
       return c.json({ success: true, stats }, { status: 200 });
     }
 
@@ -166,22 +142,11 @@ curvesRouter.post("/curves", async (c) => {
       return fail(400, "missing_classId", { detail: "classId is required" });
     }
 
-    // ── Verify enrollment: caller must be registered for this class ──
+    // Cohort aggregates are public; no enrollment gate.
     const semester = semesterId?.trim() || "";
     const db = getWorkerEnv().APP_DB;
     if (!db) throw new Error("APP_DB is not configured");
     if (semester) await ensureFfcsSemesterInD1(semester);
-
-    const enrollmentQuery = semester
-      ? `SELECT 1 FROM ffcs_class_registrations WHERE semester_id = ? AND class_id = ? AND register_no = ? LIMIT 1`
-      : `SELECT 1 FROM ffcs_class_registrations WHERE class_id = ? AND register_no = ? LIMIT 1`;
-    const enrollmentParams = semester ? [semester, classId, regNo] : [classId, regNo];
-    const enrolledRow = await db.prepare(enrollmentQuery).bind(...enrollmentParams).first();
-    if (!enrolledRow) {
-      return fail(403, "not_enrolled", {
-        detail: "You are not enrolled in this class for the given semester",
-      });
-    }
 
     // ── Curve stats ──
     const cohort = (await statsForClasses([classId]))[classId]!;
