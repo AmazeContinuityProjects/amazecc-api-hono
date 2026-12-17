@@ -26,15 +26,8 @@ import {
 import fetchTimetable from "../../lib/fetchTimeTable";
 import { attendanceItem, courseItem } from "../../types/data/attendance";
 import { getMarks } from "../../lib/marks.htmlparser2";
-import type { CourseItem } from "../../types/data/marks";
+import { ownerKeyFor } from "../../lib/marksStats";
 import {
-  ownerKeyFor,
-  type Contribution,
-} from "../../lib/marksStats";
-import {
-  computeMarksFingerprint,
-  shouldSkipMarksIngestion,
-  recordMarksIngested,
   computeClassesFingerprint,
   shouldSkipClassesSync,
   recordClassesSynced,
@@ -110,111 +103,7 @@ function mergeAttendanceWithTimetable(attendance: attendanceItem[], timetable: c
   return merged;
 }
 
-function numericValue(value: unknown): number | null {
-  if (value === null || value === undefined || String(value).trim() === "" || String(value).trim() === "-") {
-    return null;
-  }
-  const numeric = Number(value);
-  return Number.isFinite(numeric) ? numeric : null;
-}
-
-function assessmentPercent(assessment: CourseItem["assessments"][number]): number | null {
-  const score = numericValue(assessment.scoredMark);
-  const maximum = numericValue(assessment.maxMark);
-  if (score === null || maximum === null || maximum <= 0) return null;
-  const percent = (score / maximum) * 100;
-  return percent >= 0 && percent <= 100 ? percent : null;
-}
-
-function assessmentTotals(course: CourseItem | undefined) {
-  let weightPercent = 0;
-  let weightedMarks = 0;
-  for (const assessment of course?.assessments ?? []) {
-    if (assessmentPercent(assessment) === null) continue;
-    weightPercent += numericValue(assessment.weightagePercent) ?? 0;
-    weightedMarks += numericValue(assessment.weightageMark) ?? 0;
-  }
-  return { weightPercent, weightedMarks };
-}
-
-function overallPercent(theory: CourseItem | undefined, lab: CourseItem | undefined): number | null {
-  const theoryTotals = assessmentTotals(theory);
-  const labTotals = assessmentTotals(lab);
-
-  let earned: number;
-  let available: number;
-  if (!theory) {
-    earned = labTotals.weightedMarks;
-    available = labTotals.weightPercent;
-  } else if (!lab) {
-    earned = theoryTotals.weightedMarks;
-    available = theoryTotals.weightPercent;
-  } else {
-    const theoryCredits = numericValue(theory.credits);
-    const labCredits = numericValue(lab.credits);
-    if (theoryCredits === null || labCredits === null || theoryCredits <= 0 || labCredits <= 0) {
-      return null;
-    }
-    const totalCredits = theoryCredits + labCredits;
-    earned =
-      (theoryCredits * theoryTotals.weightedMarks + labCredits * labTotals.weightedMarks) /
-      totalCredits;
-    available =
-      (theoryCredits * theoryTotals.weightPercent + labCredits * labTotals.weightPercent) /
-      totalCredits;
-  }
-
-  if (available <= 0) return null;
-  return Math.min(100, Math.ceil((earned / available) * 100 - 1e-9));
-}
-
-function buildMarkContributions(courses: CourseItem[]): Contribution[] {
-  const groups = new Map<string, { theory?: CourseItem; lab?: CourseItem }>();
-  for (const course of courses) {
-    const code = course.courseCode.trim();
-    if (!code || !course.classNbr) continue;
-    const isLab =
-      course.courseType.toLowerCase().includes("lab") || course.slot.toLowerCase().startsWith("l");
-    const group = groups.get(code) ?? {};
-    group[isLab ? "lab" : "theory"] = course;
-    groups.set(code, group);
-  }
-
-  const contributions: Contribution[] = [];
-  for (const group of groups.values()) {
-    const classId = group.theory?.classNbr || group.lab?.classNbr;
-    if (!classId) continue;
-
-    const overall = overallPercent(group.theory, group.lab);
-    if (overall !== null) {
-      contributions.push({
-        classId,
-        scope: "overall",
-        mark: overall,
-        serverObserved: true,
-      });
-    }
-
-    for (const component of ["theory", "lab"] as const) {
-      for (const assessment of group[component]?.assessments ?? []) {
-        const mark = assessmentPercent(assessment);
-        const title = assessment.title.trim();
-        if (mark === null || !title) continue;
-        contributions.push({
-          classId,
-          scope: "assessment",
-          component,
-          title,
-          mark,
-          serverObserved: true,
-        });
-      }
-    }
-  }
-  return contributions;
-}
-
-async function ingestAttendanceMarks(
+async function fetchMarksForResponse(
   cookies: string,
   authorizedID: string,
   csrf: string,
@@ -234,35 +123,9 @@ async function ingestAttendanceMarks(
   const marksResult = await getMarks(cookies, authorizedID, csrf, semesterId, courseCreditMap);
   if (typeof marksResult === "string") return marksResult;
 
-  const contributions = buildMarkContributions(marksResult.courses);
-  if (contributions.length === 0) return marksResult;
-
-  const regNo = authorizedID.trim().toUpperCase();
-  const fingerprint = computeMarksFingerprint(contributions);
-
-  // If marks are unchanged from our cached observation today, skip D1 ingestion completely
-  if (await shouldSkipMarksIngestion(regNo, semesterId, fingerprint)) {
-    return marksResult;
-  }
-
-  try {
-    const ownerKey = await ownerKeyFor(regNo);
-    await enqueueSyncJob({
-      type: "INGEST_MARKS",
-      regNo,
-      semesterId,
-      contributions,
-      fingerprint,
-      ownerKey,
-      timestamp: Date.now(),
-    });
-    await recordMarksIngested(regNo, semesterId, fingerprint);
-  } catch (err) {
-    console.error(
-      "[attendance] marks ingestion/queue failed:",
-      err instanceof Error ? err.message : String(err),
-    );
-  }
+  // Cohort marks statistics are single-sourced from AmazeCC-API, whose own
+  // attendance route ingests server-side; Hono no longer ingests marks into
+  // D1. The marks payload above is still returned to the caller unchanged.
   return marksResult;
 }
 
@@ -299,7 +162,7 @@ attendanceRoute.post("/attendance", async (c) => {
 
     let marksRes: Awaited<ReturnType<typeof getMarks>>;
     try {
-      marksRes = await ingestAttendanceMarks(
+      marksRes = await fetchMarksForResponse(
         cookieHeaderValue,
         String(authorizedID),
         String(csrf),

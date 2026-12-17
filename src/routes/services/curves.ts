@@ -8,8 +8,9 @@
  * Body: { classIds[]?, classId?, scope?, assessmentKey?, semesterId? }
  *   - scope: "overall" | "assessment" (default "overall")
  *   - assessmentKey: required when scope === "assessment"
- *   - classIds: batch mode for the app's cohort-statistics view; enrollment is
- *     checked against FFCS registrations and both overall/assessment stats return.
+ *   - classIds: batch mode for the app's cohort-statistics view; stats are
+ *     proxied from AmazeCC-API (the single source) and both overall and
+ *     per-assessment stats return.
  *
  * Returns (single class):
  *   { success, classId, stats, classmates }
@@ -35,7 +36,7 @@ import {
   formParams,
 } from "../../lib/vtop";
 import { parseStudentProfile } from "../../lib/parsers/student-profile";
-import { ensureSchema, statsForClasses } from "../../lib/marksStats";
+import { ensureSchema } from "../../lib/marksStats";
 import { ensureFfcsSemesterInD1, readD1Registrations } from "../../lib/socialD1";
 import { getStudentProfileByRegNo } from "../../lib/student-profiles";
 
@@ -46,6 +47,85 @@ const classRosterCache = new Map<string, { roster: Array<{ reg_no: string; displ
 
 function fail(status: number, error: string, extra?: Record<string, unknown>) {
   return Response.json({ success: false, error, ...extra }, { status });
+}
+
+/** AmazeCC-API origin for cohort stats (single source; see wrangler vars). */
+function getAmazeccApiBaseUrl(): string {
+  const raw = getWorkerEnv().AMAZECC_API_BASE_URL || "https://api.amazecc.com";
+  return raw.replace(/\/+$/, "");
+}
+
+type UpstreamAssessmentStats = {
+  count: number;
+  mean: number;
+  sd: number;
+  component?: string;
+  title?: string;
+};
+type UpstreamClassStats = {
+  count: number;
+  mean: number;
+  sd: number;
+  assessments: Record<string, UpstreamAssessmentStats>;
+};
+
+// AmazeCC-API allows 60 requests/min/IP and every caller behind this worker
+// shares one egress IP, so successful reads are cached briefly per isolate
+// (and concurrent identical reads deduped) to keep upstream pressure low.
+const UPSTREAM_STATS_CACHE_TTL_MS = 120_000;
+const upstreamStatsCache = new Map<
+  string,
+  { stats: Record<string, UpstreamClassStats>; expiresAt: number }
+>();
+const upstreamStatsInflight = new Map<string, Promise<Record<string, UpstreamClassStats>>>();
+
+async function fetchUpstreamStats(
+  classIds: string[],
+): Promise<Record<string, UpstreamClassStats>> {
+  const cacheKey = [...classIds].sort().join(",");
+  const cached = upstreamStatsCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) return cached.stats;
+  const inflight = upstreamStatsInflight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const pending = (async () => {
+    const res = await fetch(`${getAmazeccApiBaseUrl()}/api/marks/stats`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ classIds }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const payload = (await res
+      .json()
+      .catch(() => null)) as {
+      success?: boolean;
+      stats?: Record<string, UpstreamClassStats>;
+    } | null;
+    if (
+      !res.ok ||
+      !payload?.success ||
+      typeof payload.stats !== "object" ||
+      payload.stats === null
+    ) {
+      throw new Error(`upstream marks stats failed: HTTP ${res.status}`);
+    }
+    const stats = payload.stats;
+    for (const id of classIds) {
+      stats[id] ??= { count: 0, mean: 0, sd: 0, assessments: {} };
+    }
+    if (upstreamStatsCache.size > 500) upstreamStatsCache.clear();
+    upstreamStatsCache.set(cacheKey, {
+      stats,
+      expiresAt: Date.now() + UPSTREAM_STATS_CACHE_TTL_MS,
+    });
+    return stats;
+  })();
+  upstreamStatsInflight.set(cacheKey, pending);
+  try {
+    return await pending;
+  } finally {
+    upstreamStatsInflight.delete(cacheKey);
+  }
 }
 
 type RequestBody = {
@@ -101,19 +181,7 @@ curvesRouter.post("/curves", async (c) => {
   const authHeader = c.req.raw.headers.get("authorization") ?? "";
   const body = (await c.req.json().catch(() => ({}))) as RequestBody;
 
-  // Identity is optional: aggregate cohort stats are public. A resolved reg_no
-  // is only used to exclude the caller from the classmates list when supplied.
-  let regNo: string | null = null;
-  if (authHeader.toLowerCase().startsWith("dpop ")) {
-    const identity = await verifyAmazeSession(c.req.raw);
-    if (identity?.vtopRegNo) regNo = identity.vtopRegNo.trim().toUpperCase();
-  } else {
-    regNo = await resolveRegNo(authHeader, body);
-  }
-
   try {
-    await ensureSchema();
-
     if (body.classIds !== undefined) {
       if (!Array.isArray(body.classIds) || body.classIds.length > 100) {
         return fail(400, "invalid_classIds", {
@@ -132,9 +200,23 @@ curvesRouter.post("/curves", async (c) => {
         return fail(400, "no_valid_classIds", { detail: "No usable class ids were provided" });
       }
 
-      // Cohort aggregates are public: any caller may read any requested class.
-      const stats = await statsForClasses(requested);
+      // Cohort aggregates are public and single-sourced from AmazeCC-API; the
+      // caller's identity buys nothing here, so resolving it (a VTOP profile
+      // call) is skipped entirely on this path.
+      const stats = await fetchUpstreamStats(requested);
       return c.json({ success: true, stats }, { status: 200 });
+    }
+
+    await ensureSchema();
+
+    // Identity is optional: aggregate cohort stats are public. A resolved reg_no
+    // is only used to exclude the caller from the classmates list when supplied.
+    let regNo: string | null = null;
+    if (authHeader.toLowerCase().startsWith("dpop ")) {
+      const identity = await verifyAmazeSession(c.req.raw);
+      if (identity?.vtopRegNo) regNo = identity.vtopRegNo.trim().toUpperCase();
+    } else {
+      regNo = await resolveRegNo(authHeader, body);
     }
 
     const { classId, scope = "overall", assessmentKey, semesterId } = body;
@@ -148,8 +230,8 @@ curvesRouter.post("/curves", async (c) => {
     if (!db) throw new Error("APP_DB is not configured");
     if (semester) await ensureFfcsSemesterInD1(semester);
 
-    // ── Curve stats ──
-    const cohort = (await statsForClasses([classId]))[classId]!;
+    // ── Curve stats (proxied from AmazeCC-API; classmates remain D1-backed) ──
+    const cohort = (await fetchUpstreamStats([classId]))[classId]!;
     let stats: { count: number; mean: number; sd: number; component?: string; title?: string };
     if (scope === "assessment") {
       if (!assessmentKey) {
