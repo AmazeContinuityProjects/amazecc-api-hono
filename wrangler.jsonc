@@ -33,6 +33,9 @@
   "compatibility_flags": ["nodejs_compat"],
   "account_id": "5abd6d7c8175ba56c3058e34db158aa8",
   "workers_dev": true,
+  "vars": {
+    "AMAZECC_API_BASE_URL": "https://api.amazecc.com"
+  },
   "routes": [
     {
       "pattern": "hono.amazecc.com",

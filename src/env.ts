@@ -29,6 +29,8 @@ export interface WorkerEnv {
   ADMIN_VTOP_IDS?: string;
   TRUSTED_IP_HEADER?: string;
   VTOP_BASE_URL?: string;
+  /** AmazeCC-API origin serving cohort marks stats for /api/services/curves. */
+  AMAZECC_API_BASE_URL?: string;
   VAPID_PRIVATE_KEY?: string;
   NEXT_PUBLIC_VAPID_PUBLIC_KEY?: string;
   CRON_SECRET?: string;
